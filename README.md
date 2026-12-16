@@ -20,15 +20,16 @@ A tiny macOS utility that mirrors an external monitor in a resizable window.
 ## How to Use
 | Action                  | How                                                         |
 |-------------------------|-------------------------------------------------------------|
-| Show / hide preview     | **Left-click** menu bar icon **or** press **⌥ B**          |
-| Switch mirrored display | **Right-click** menu bar icon → choose monitor             |
+| Show / hide preview     | Click menu bar icon → **Show External Screen Preview** **or** press **⌥ B** |
+| Switch mirrored display | Click menu bar icon → choose monitor             |
 | Control the monitor     | **Click / drag / scroll inside the preview** — it lands on the mirrored monitor |
-| Toggle click-through    | **Right-click** menu bar icon → **Click Through to Monitor** |
-| Presenter mode          | **Right-click** menu bar icon → **Presenter Mode (Mac → Monitor)** |
-| Hide windows from audience | **Right-click** menu bar icon → **Settings…** |
-| Pin hidden windows on top (click-through) | Your recorded shortcut, **or** right-click → **Pin Windows** |
-| Bring a hidden window to the front | Your recorded shortcut, **or** right-click → **Bring Hidden Window to Front** |
-| Quit ScreenInScreen     | **Right-click** menu bar icon → **Quit ScreenInScreen**    |
+| Toggle click-through    | Click menu bar icon → **Click Through to Monitor** |
+| Presenter mode          | Click menu bar icon → **Presenter Mode (Mac → Monitor)** |
+| Hide windows from audience | Click menu bar icon → **Settings…** |
+| Pin hidden windows on top (click-through) | Your recorded shortcut, **or** menu bar icon → **Pin Windows** |
+| Bring a hidden window to the front | Your recorded shortcut, **or** menu bar icon → **Bring Hidden Window to Front** |
+| Freeze the audience's screen | Your recorded shortcut, **or** menu bar icon → **Freeze Audience Screen** |
+| Quit ScreenInScreen     | Click menu bar icon → **Quit ScreenInScreen**    |
 
 *Window size & position are remembered across launches.*
 
@@ -83,6 +84,24 @@ Mission Control. With several windows ticked, each press moves on to the next
 one. Pinned windows are skipped; the window must be on the current Space.
 Needs **Accessibility** access.
 
+**Freeze.** Record a third shortcut under **Freeze audience screen** in the
+same panel. Pressing it holds the external display on its current picture, so
+you can rearrange windows, look something up or prepare the next demo while
+the audience keeps seeing the frozen frame. While it's frozen, a small
+thumbnail of what the audience sees sits in the bottom-left corner of your
+screen with a red **Frozen** badge. Press the shortcut again (or use
+**Freeze Audience Screen** in the menu) and the mirror goes live again, and
+the thumbnail goes away. Only works while Presenter Mode is on; turning
+Presenter Mode off also ends the freeze.
+
+**Screenshots stay private.** Taking a screenshot while presenting (⌘⇧3,
+⌘⇧4, ⌘⇧5) doesn't show on the external display: the audience keeps seeing
+your screen live, but without the selection box, the dimming, the ⌘⇧5
+toolbar or the floating thumbnail — and without the crosshair pointer
+(macOS 14 or newer).
+ScreenInScreen's own menu and windows never appear on the external display
+either.
+
 *The ⌥B shortcut is a system-wide hotkey: it works from any app and needs no
 extra permission.*
 
@@ -105,7 +124,7 @@ extra permission.*
   ScreenInScreen now prompts you and can open that pane directly.  
 * **⌥B does nothing from another app? Clicks don't reach the monitor?**  
   Grant **Accessibility** access (see above), and check that
-  **Click Through to Monitor** is ticked in the right-click menu.  
+  **Click Through to Monitor** is ticked in the menu bar menu.  
 * **Gatekeeper blocked?**  
   Right-click → Open once; macOS remembers the choice.
 

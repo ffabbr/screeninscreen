@@ -84,6 +84,11 @@ final class FrameRelay {
     private var pending: CGImage?
     private var scheduled = false
     private weak var layer: CALayer?
+    /// While paused the layer keeps its current picture, but frames are
+    /// still rendered: `latest` is shown the moment the pause ends, even if
+    /// nothing on screen changes (an idle screen produces no new frames).
+    private var paused = false
+    private var latest: CGImage?
 
     /// Device-pixel size to Lanczos-resample frames to (nil: use as captured).
     /// Guarded by `lock`: written from the main thread, read per frame.
@@ -129,6 +134,7 @@ final class FrameRelay {
 
         lock.lock()
         pending = cgImg
+        latest = cgImg
         let needsSchedule = !scheduled
         scheduled = true
         lock.unlock()
@@ -140,16 +146,33 @@ final class FrameRelay {
             let img = self.pending
             self.pending = nil
             self.scheduled = false
+            let isPaused = self.paused
             self.lock.unlock()
-            self.layer?.contents = img
+            if !isPaused, let img { self.layer?.contents = img }
         }
     }
 
-    func clear() {
+    /// Hold the layer on its current picture (true) or resume live frames
+    /// (false), jumping straight to the newest one. Main thread.
+    func setPaused(_ pause: Bool) {
+        lock.lock()
+        paused = pause
+        let img = latest
+        lock.unlock()
+        if !pause, let img { layer?.contents = img }
+    }
+
+    /// Forget every frame rendered so far: resuming then keeps the held
+    /// picture until a newer frame arrives. For frames that may still show
+    /// something the capture filter has just been told to leave out.
+    func dropRendered() {
         lock.lock()
         pending = nil
+        latest = nil
         lock.unlock()
     }
+
+    func clear() { dropRendered() }
 }
 
 /// Hands the newest frame of a stream to the main thread as a bare IOSurface.
@@ -584,19 +607,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var trustPollTimer: Timer?
     private static let pinShortcutDefaultsKey = "PinHiddenWindowsShortcut"
     private static let focusShortcutDefaultsKey = "FocusHiddenWindowShortcut"
+    private static let freezeShortcutDefaultsKey = "FreezeAudienceShortcut"
     private lazy var pinHotKey = GlobalHotKey { [weak self] in self?.togglePinned() }
     private lazy var focusHotKey = GlobalHotKey { [weak self] in self?.focusHiddenWindow() }
+    private lazy var freezeHotKey = GlobalHotKey { [weak self] in self?.toggleFrozen() }
 
     private static func defaultsKey(for slot: WindowPickerController.ShortcutSlot) -> String {
         switch slot {
         case .pin: return pinShortcutDefaultsKey
         case .focus: return focusShortcutDefaultsKey
+        case .freeze: return freezeShortcutDefaultsKey
         }
     }
     private func hotKey(for slot: WindowPickerController.ShortcutSlot) -> GlobalHotKey {
         switch slot {
         case .pin: return pinHotKey
         case .focus: return focusHotKey
+        case .freeze: return freezeHotKey
         }
     }
     private static let toggleShortcut = KeyShortcut(keyCode: UInt32(kVK_ANSI_B),
@@ -605,16 +632,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
 
-        // menu‑bar item (left‑click = toggle, right‑click = menu)
+        // menu‑bar item: any click opens the menu
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
             btn.image = NSImage(systemSymbolName: "display", accessibilityDescription: "ScreenInScreen")
-            btn.toolTip = "ScreenInScreen — Toggle Preview (⌥B)"
-            btn.target = self
-            btn.action = #selector(statusItemClicked(_:))
-            btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            btn.toolTip = "ScreenInScreen"
         }
         statusMenu.delegate = self
+        statusItem.menu = statusMenu
 
         mirror.showWindow()
         registerHotkey()
@@ -652,22 +677,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: status‑item click handler --------------------------------------
-    @objc private func statusItemClicked(_ sender: Any?) {
-        guard let event = NSApp.currentEvent else { return }
-        if event.type == .rightMouseUp {
-            // show dropdown on right‑click
-            statusItem.menu = statusMenu
-            statusItem.button?.performClick(nil) // pops menu
-            statusItem.menu = nil                // detach menu to keep left‑click action
-        } else {
-            mirror.toggleWindow()                 // left‑click toggles preview
-        }
-    }
-
     // MARK: menu
+    /// Keep the menu off the audience's screen in Presenter Mode.
+    func menuWillOpen(_ menu: NSMenu) { presenter.holdForMenu() }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        let previewItem = NSMenuItem(title: "Show External Screen Preview  (⌥B)",
+                                     action: #selector(togglePreview), keyEquivalent: "")
+        previewItem.state = mirror.isWindowVisible ? .on : .off
+        menu.addItem(previewItem)
+        menu.addItem(.separator())
+
         for (idx, id) in DisplayHelper.selectable.enumerated() {
             let item = NSMenuItem(title: DisplayHelper.name(for: id, idx: idx),
                                   action: #selector(selectDisplay(_:)), keyEquivalent: "")
@@ -691,6 +712,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var focusTitle = "Bring Hidden Window to Front"
         if let shortcut = KeyShortcut.load(Self.focusShortcutDefaultsKey) { focusTitle += "  (\(shortcut.display))" }
         menu.addItem(NSMenuItem(title: focusTitle, action: #selector(focusHiddenWindow), keyEquivalent: ""))
+        var freezeTitle = "Freeze Audience Screen"
+        if let shortcut = KeyShortcut.load(Self.freezeShortcutDefaultsKey) { freezeTitle += "  (\(shortcut.display))" }
+        // No action (greyed out) unless presenting — there's nothing to freeze.
+        let freezeItem = NSMenuItem(title: freezeTitle,
+                                    action: presenter.isActive ? #selector(toggleFrozen) : nil,
+                                    keyEquivalent: "")
+        freezeItem.state = presenter.isFrozen ? .on : .off
+        menu.addItem(freezeItem)
 
         menu.addItem(.separator())
 
@@ -707,6 +736,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit ScreenInScreen", action: #selector(quit), keyEquivalent: "q"))
     }
+    @objc private func togglePreview() { mirror.toggleWindow() }
+
     @objc private func selectDisplay(_ sender: NSMenuItem) {
         guard let num = sender.representedObject as? NSNumber else { return }
         let id = CGDirectDisplayID(truncating: num)
@@ -768,6 +799,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // Ticked windows that were closed since simply fail and are skipped.
         if !ids.contains(where: { WindowFocus.focus($0) }) { NSSound.beep() }
+    }
+
+    /// Hold the audience's picture on its current frame, or let it go live
+    /// again. Only meaningful in Presenter Mode.
+    @objc private func toggleFrozen() {
+        guard presenter.isActive else {
+            NSSound.beep()
+            return
+        }
+        if presenter.isFrozen {
+            presenter.setFrozen(false)
+            return
+        }
+        var caption = "Frozen"
+        if let shortcut = KeyShortcut.load(Self.freezeShortcutDefaultsKey) {
+            caption += " — \(shortcut.display) to resume"
+        }
+        presenter.setFrozen(true, caption: caption)
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
@@ -1152,6 +1201,8 @@ final class MirrorController: NSObject, SCStreamOutput, SCStreamDelegate, NSWind
         if !wasShown || stream == nil { scheduleSync() }
     }
 
+    var isWindowVisible: Bool { window.isVisible }
+
     func toggleWindow() {
         if window.isVisible { hideWindow() } else { showWindow() }
     }
@@ -1288,6 +1339,26 @@ final class PresenterController: NSObject, SCStreamOutput, SCStreamDelegate {
     private(set) var isPinned = false
     private let pinner = WindowPinner()
 
+    /// The audience's picture is held on its last frame (session-only).
+    private(set) var isFrozen = false
+    /// Thumbnail of the frozen picture on the presenter's own screen.
+    private lazy var freezePreview = FreezePreview()
+    private var freezeCaption = "Frozen"
+
+    /// Our own windows (menus, panels, alerts) and macOS's screenshot UI
+    /// (⌘⇧3/4/5) are kept off the audience's screen: they are excluded from
+    /// the capture while the picture stays live. Only when a new one appears
+    /// is the picture held — for the moment it takes the updated filter to
+    /// reach the stream.
+    private let privateWindows = PrivateWindowWatcher()
+    /// Private windows a filter update has already been made for.
+    private var handledPrivateWindows: Set<CGWindowID> = []
+    private var privacyHold = false
+    private var privacyHoldGeneration = 0
+    /// The pointer is left out of the capture during a selection: it turns
+    /// into the screenshot crosshair, which would give the game away.
+    private var cursorHidden = false
+
     private var outputWindow: NSWindow?
     private let contentLayer = CALayer()
     private lazy var relay = FrameRelay(layer: contentLayer)
@@ -1312,6 +1383,7 @@ final class PresenterController: NSObject, SCStreamOutput, SCStreamDelegate {
         // A window parked or returned: the veil must stop/start covering it,
         // and the new overlay must be swept into the capture exclusions.
         pinner.onChange = { [weak self] in self?.refreshCaptureFilters() }
+        privateWindows.onChange = { [weak self] in self?.privateWindowsChanged() }
         contentLayer.contentsGravity = .resize
         contentLayer.magnificationFilter = .trilinear
         contentLayer.minificationFilter = .trilinear
@@ -1340,11 +1412,20 @@ final class PresenterController: NSObject, SCStreamOutput, SCStreamDelegate {
         restartAttempts = 0
         outputDisplayID = displayID
         makeOutputWindow(on: screen)
+        // Build the freeze thumbnail now, before the first capture filter, so
+        // that filter's "exclude our own windows" sweep already covers it.
+        _ = freezePreview
+        privateWindows.start()
         scheduleStart()
     }
 
     func stop() {
         guard isActive else { return }
+        setFrozen(false)
+        privateWindows.stop()
+        endPrivacyHold()
+        handledPrivateWindows = []
+        cursorHidden = false
         isActive = false
         outputDisplayID = nil
         outputWindow?.orderOut(nil)
@@ -1362,6 +1443,114 @@ final class PresenterController: NSObject, SCStreamOutput, SCStreamDelegate {
         outputWindow?.setFrame(screen.frame, display: true)
         layoutContentLayer()
         reconfigure()
+        if isFrozen { showFreezePreview() }   // output aspect may differ
+    }
+
+    // MARK: freeze
+
+    /// Hold the audience's picture on its current frame — or let it go live
+    /// again. While frozen, a thumbnail of what the audience sees sits in the
+    /// bottom-left corner of the presenter's own screen. Only while active.
+    func setFrozen(_ frozen: Bool, caption: String = "Frozen") {
+        guard frozen != isFrozen, isActive else { return }
+        isFrozen = frozen
+        updateRelayPause()
+        if frozen {
+            freezeCaption = caption
+            showFreezePreview()
+            // On recent macOS, ScreenCaptureKit ignores `sharingType = .none`:
+            // make sure the thumbnail is excluded from the frames captured
+            // meanwhile, or the audience would see it the moment we resume.
+            refreshCaptureFilters()
+        } else {
+            freezePreview.hide()
+        }
+    }
+
+    /// The audience's picture holds while frozen *or* while a private window
+    /// is being taken out of it — either one alone keeps it still.
+    private func updateRelayPause() {
+        relay.setPaused(isFrozen || privacyHold)
+    }
+
+    // MARK: private windows (ours, screenshot UI)
+
+    private func privateWindowsChanged() {
+        updateCursorVisibility()
+        let fresh = privateWindows.windowIDs.subtracting(handledPrivateWindows)
+        guard !fresh.isEmpty, isActive else { return }   // one going away needs no new filter
+        if handledPrivateWindows.count > 4096 { handledPrivateWindows = privateWindows.windowIDs }
+        handledPrivateWindows.formUnion(fresh)
+        holdUntilExcluded()
+    }
+
+    /// New private windows are on screen but still part of the capture: hold
+    /// the picture until the filter that removes them is in effect.
+    private func holdUntilExcluded() {
+        let generation = beginPrivacyHold()
+        refreshCaptureFilters { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                guard let self, generation == self.privacyHoldGeneration else { return }
+                // Frames from before the switch may have trickled in since —
+                // they must never be what the audience sees on resume.
+                self.relay.dropRendered()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    self.endPrivacyHold(generation)
+                }
+            }
+        }
+        // Safety net, should the filter update never report back.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.endPrivacyHold(generation)
+        }
+    }
+
+    /// Our menu-bar menu is about to open. Its window doesn't exist yet, so
+    /// hold the picture *now*; once the window shows up, the watcher takes
+    /// over (and if it is an old, already-excluded one, this simply expires).
+    func holdForMenu() {
+        guard isActive else { return }
+        let generation = beginPrivacyHold()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.endPrivacyHold(generation)
+        }
+    }
+
+    private func beginPrivacyHold() -> Int {
+        privacyHoldGeneration += 1
+        privacyHold = true
+        updateRelayPause()
+        return privacyHoldGeneration
+    }
+
+    /// Ends the hold — only the newest one when `generation` is given, so an
+    /// older window's release can't cut short the wait for a newer one.
+    private func endPrivacyHold(_ generation: Int? = nil) {
+        if let generation, generation != privacyHoldGeneration { return }
+        guard privacyHold else { return }
+        privacyHold = false
+        updateRelayPause()
+    }
+
+    private func updateCursorVisibility() {
+        let hide = privateWindows.isSelecting
+        guard hide != cursorHidden else { return }
+        cursorHidden = hide
+        // macOS 13 can only change it by restarting the stream — not worth
+        // a black flash; there the crosshair stays visible.
+        guard let s = stream, #available(macOS 14.0, *) else { return }
+        let cfg = makeConfiguration()
+        Task { try? await s.updateConfiguration(cfg) }
+    }
+
+    /// The thumbnail mimics the external display: its aspect ratio, with the
+    /// frozen picture letterboxed exactly as the audience sees it.
+    private func showFreezePreview() {
+        guard let builtin = DisplayHelper.builtin,
+              let screen = DisplayHelper.screen(for: builtin),
+              let out = outputDisplayID else { return }
+        freezePreview.show(image: contentLayer.contents, aspect: CGDisplayBounds(out).size,
+                           caption: freezeCaption, on: screen)
     }
 
     // MARK: hidden windows
@@ -1383,13 +1572,16 @@ final class PresenterController: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Rebuild the veil's and the audience stream's filters from the current
     /// window set (our own windows, incl. fresh overlays, are excluded).
-    private func refreshCaptureFilters() {
+    /// `done` runs on the main thread once the new filter is in effect (or
+    /// there was no stream to update).
+    private func refreshCaptureFilters(then done: (() -> Void)? = nil) {
         filterVersion += 1
         refreshVeil()
         // No stream yet: one may be starting up — it re-checks `filterVersion`
         // once it is live and comes back here if its filter is stale.
-        guard isActive, let s = stream else { return }
+        guard isActive, let s = stream else { done?(); return }
         Task { @MainActor [weak self] in
+            defer { done?() }
             guard let self, let filter = await self.makeFilter() else { return }
             do { try await s.updateContentFilter(filter) }
             catch { await self.startStream() }   // stream died — rebuild it
@@ -1488,6 +1680,7 @@ final class PresenterController: NSObject, SCStreamOutput, SCStreamDelegate {
         let pid = ProcessInfo.processInfo.processIdentifier
         let excluded = content.windows.filter { w in
             hiddenWindowIDs.contains(w.windowID) || w.owningApplication?.processID == pid
+                || privateWindows.windowIDs.contains(w.windowID)
         }
         return SCContentFilter(display: disp, excludingWindows: excluded)
     }
@@ -1501,7 +1694,7 @@ final class PresenterController: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         cfg.queueDepth = 3
-        cfg.showsCursor = true        // the audience should see the pointer
+        cfg.showsCursor = !cursorHidden   // the audience should see the pointer
         return cfg
     }
 
@@ -1593,6 +1786,7 @@ final class PresenterController: NSObject, SCStreamOutput, SCStreamDelegate {
         outputWindow?.setFrame(screen.frame, display: true)
         layoutContentLayer()
         reconfigure()
+        if isFrozen { showFreezePreview() }   // re-anchor in the corner
     }
 
     // MARK: SCStreamOutput / delegate
@@ -1624,6 +1818,180 @@ final class PresenterController: NSObject, SCStreamOutput, SCStreamDelegate {
         alert.informativeText = info
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+}
+
+// MARK: – Freeze preview ------------------------------------------------------
+
+/// Small always-on-top thumbnail of the frozen audience picture, anchored in
+/// the bottom-left corner of the presenter's own screen. Purely a reminder:
+/// it never takes clicks and never shows up in any capture of ours.
+final class FreezePreview {
+    private static let width: CGFloat = 240
+    private static let margin: CGFloat = 16
+
+    private let panel: NSPanel
+    private let imageLayer = CALayer()
+    private let caption = NSTextField(labelWithString: "")
+
+    init() {
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 135),
+                        styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false   // we're almost never the active app
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true   // never in the way of the presenter
+        // Just above the .floating preview mirror and pinned window copies.
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.sharingType = .none
+
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: 135))
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
+        view.layer?.cornerRadius = 8
+        view.layer?.masksToBounds = true
+        view.layer?.borderWidth = 1
+        view.layer?.borderColor = NSColor.white.withAlphaComponent(0.25).cgColor
+
+        imageLayer.frame = view.bounds
+        imageLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        imageLayer.contentsGravity = .resizeAspect   // letterboxed like the output
+        imageLayer.minificationFilter = .trilinear
+        imageLayer.actions = ["contents": NSNull(), "bounds": NSNull(),
+                              "position": NSNull(), "frame": NSNull()]
+        view.layer?.addSublayer(imageLayer)
+
+        // Red "frozen" badge in the top-left corner.
+        let badge = NSView()
+        badge.wantsLayer = true
+        badge.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.9).cgColor
+        badge.layer?.cornerRadius = 4
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        caption.font = .systemFont(ofSize: 10, weight: .semibold)
+        caption.textColor = .white
+        caption.lineBreakMode = .byTruncatingTail
+        caption.translatesAutoresizingMaskIntoConstraints = false
+        caption.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        badge.addSubview(caption)
+        view.addSubview(badge)
+        NSLayoutConstraint.activate([
+            caption.leadingAnchor.constraint(equalTo: badge.leadingAnchor, constant: 5),
+            caption.trailingAnchor.constraint(equalTo: badge.trailingAnchor, constant: -5),
+            caption.topAnchor.constraint(equalTo: badge.topAnchor, constant: 2),
+            caption.bottomAnchor.constraint(equalTo: badge.bottomAnchor, constant: -2),
+            badge.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
+            badge.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
+            badge.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -6),
+        ])
+        panel.contentView = view
+    }
+
+    /// Show `image` (a layer's contents) at the aspect ratio of `aspect`,
+    /// in the bottom-left corner of `screen`. Safe to call again to update.
+    func show(image: Any?, aspect: CGSize, caption text: String, on screen: NSScreen) {
+        let ratio = aspect.width > 0 && aspect.height > 0 ? aspect.height / aspect.width : 9.0 / 16.0
+        let size = NSSize(width: Self.width, height: (Self.width * ratio).rounded())
+        // visibleFrame keeps clear of the Dock and the menu bar.
+        let area = screen.visibleFrame
+        panel.setFrame(NSRect(x: area.minX + Self.margin, y: area.minY + Self.margin,
+                              width: size.width, height: size.height), display: true)
+        imageLayer.contents = image
+        caption.stringValue = text
+        panel.orderFrontRegardless()
+    }
+
+    func hide() {
+        panel.orderOut(nil)
+        imageLayer.contents = nil   // don't pin the frozen frame in memory
+    }
+}
+
+// MARK: – Private window watcher ----------------------------------------------
+
+/// Spots windows the audience must never see the moment they appear: our own
+/// (menus, panels, alerts — new windows aren't in the last capture filter)
+/// and macOS's screenshot UI (the ⌘⇧4 selection overlay, the ⌘⇧5 toolbar,
+/// the floating thumbnail), which comes from short-lived helper processes.
+/// No notification announces either, so the on-screen windows are polled
+/// (only while Presenter Mode is on).
+final class PrivateWindowWatcher {
+    /// Main thread, whenever `windowIDs` or `isSelecting` changes.
+    var onChange: (() -> Void)?
+    /// All on-screen windows of ours and of the screenshot tools.
+    private(set) var windowIDs: Set<CGWindowID> = []
+    /// A screenshot selection overlay covers the built-in screen (⌘⇧4, ⌘⇧5).
+    private(set) var isSelecting = false
+
+    private var timer: Timer?
+    private let ownPID = ProcessInfo.processInfo.processIdentifier
+    /// pid → "is a screenshot tool". Matched by executable, not by owner
+    /// name: that one is localised ("Bildschirmfoto", "Screenshot", …).
+    private var toolPIDs: [pid_t: Bool] = [:]
+    private static let toolExecutables: Set<String> = ["screencapture", "screencaptureui"]
+
+    func start() {
+        guard timer == nil else { return }
+        // Common modes: keeps firing while a menu is being tracked.
+        let t = Timer(timeInterval: 1.0 / 15, repeats: true) { [weak self] _ in self?.poll() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        poll()
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        toolPIDs.removeAll()
+        guard !windowIDs.isEmpty || isSelecting else { return }
+        windowIDs = []
+        isSelecting = false
+        onChange?()
+    }
+
+    private func isScreenshotTool(_ pid: pid_t) -> Bool {
+        if let known = toolPIDs[pid] { return known }
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let isTool = proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0
+            && Self.toolExecutables.contains((String(cString: buffer) as NSString).lastPathComponent)
+        if toolPIDs.count > 512 { toolPIDs.removeAll() }   // pids get reused
+        toolPIDs[pid] = isTool
+        return isTool
+    }
+
+    private func poll() {
+        guard let source = DisplayHelper.builtin,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                    kCGNullWindowID) as? [[String: Any]] else { return }
+        let display = CGDisplayBounds(source)
+        var ids = Set<CGWindowID>()
+        var selecting = false
+        for info in list {
+            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
+            if pid == ownPID {
+                ids.insert(id)
+                continue
+            }
+            guard isScreenshotTool(pid) else { continue }
+            ids.insert(id)
+            // The selection overlay spans the whole screen; the toolbar and
+            // the thumbnail are small.
+            if let dict = info[kCGWindowBounds as String] as? NSDictionary,
+               let bounds = CGRect(dictionaryRepresentation: dict as CFDictionary) {
+                let covered = bounds.intersection(display)
+                if covered.width >= display.width * 0.9, covered.height >= display.height * 0.9 {
+                    selecting = true
+                }
+            }
+        }
+        guard ids != windowIDs || selecting != isSelecting else { return }
+        windowIDs = ids
+        isSelecting = selecting
+        onChange?()
     }
 }
 
@@ -2224,6 +2592,7 @@ final class WindowPickerController: NSObject, NSTableViewDataSource, NSTableView
     enum ShortcutSlot: Int, CaseIterable {
         case pin     // pin the hidden windows on top, click-through
         case focus   // bring a hidden window to the front
+        case freeze  // freeze / unfreeze the audience's picture
     }
     /// The stored shortcut for a slot, if any.
     var shortcut: (ShortcutSlot) -> KeyShortcut? = { _ in nil }
@@ -2238,14 +2607,14 @@ final class WindowPickerController: NSObject, NSTableViewDataSource, NSTableView
     private let transparencySlider = FirstMouseSlider()
     private let transparencyValue = NSTextField(labelWithString: "")
     private let shortcutButtons: [ShortcutSlot: FirstMouseButton] =
-        [.pin: FirstMouseButton(), .focus: FirstMouseButton()]
+        [.pin: FirstMouseButton(), .focus: FirstMouseButton(), .freeze: FirstMouseButton()]
     private var recordingSlot: ShortcutSlot?
     private var recordingMonitor: Any?
     private var refreshTimer: Timer?
     private var panelBuilt = false
 
     private lazy var panel: NSPanel = {
-        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 440),
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 470),
                         styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel],
                         backing: .buffered, defer: false)
         p.title = "Hidden Windows"
@@ -2289,6 +2658,8 @@ final class WindowPickerController: NSObject, NSTableViewDataSource, NSTableView
         let shortcutRow = makeShortcutRow(title: "Pin on top, click-through:", slot: .pin)
         // Shortcut that makes a hidden window the active one.
         let focusRow = makeShortcutRow(title: "Bring to front:", slot: .focus)
+        // Shortcut that holds the audience's picture on its current frame.
+        let freezeRow = makeShortcutRow(title: "Freeze audience screen:", slot: .freeze)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("window"))
         // The single column must always span the table, whatever the panel
@@ -2315,6 +2686,7 @@ final class WindowPickerController: NSObject, NSTableViewDataSource, NSTableView
         content.addSubview(sliderRow)
         content.addSubview(shortcutRow)
         content.addSubview(focusRow)
+        content.addSubview(freezeRow)
         content.addSubview(scroll)
         NSLayoutConstraint.activate([
             label.topAnchor.constraint(equalTo: content.topAnchor, constant: 10),
@@ -2330,7 +2702,10 @@ final class WindowPickerController: NSObject, NSTableViewDataSource, NSTableView
             focusRow.topAnchor.constraint(equalTo: shortcutRow.bottomAnchor, constant: 6),
             focusRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
             focusRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
-            scroll.topAnchor.constraint(equalTo: focusRow.bottomAnchor, constant: 8),
+            freezeRow.topAnchor.constraint(equalTo: focusRow.bottomAnchor, constant: 6),
+            freezeRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            freezeRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            scroll.topAnchor.constraint(equalTo: freezeRow.bottomAnchor, constant: 8),
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor),
