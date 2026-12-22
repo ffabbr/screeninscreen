@@ -8,8 +8,10 @@ A tiny macOS utility that mirrors an external monitor in a resizable window.
 1. **Download** the latest `ScreenInScreen-<version>.dmg` from the
    [Releases](../../releases/latest) page, open it, and drag **ScreenInScreen**
    to **Applications**.  
-2. First launch: **Right-click** → **Open** → **Open** (the app is ad-hoc
-   signed, not notarized, so Gatekeeper asks once).  
+2. First launch: the app is ad-hoc signed, not notarized, so macOS blocks it
+   once. Open it, dismiss the warning, then click **Open Anyway** under
+   System Settings ▸ Privacy & Security. (On macOS 13 and 14, **Right-click**
+   → **Open** → **Open** works too.)  
 3. Click **OK** when macOS asks for *Screen & System Audio Recording* access
    (or enable ScreenInScreen under System Settings ▸ Privacy & Security ▸
    Screen & System Audio Recording).  
@@ -110,9 +112,9 @@ extra permission.*
 ## System Requirements
 |                | Minimum                       |
 |----------------|-------------------------------|
-| **macOS**      | 13 (Ventura) or newer         |
+| **macOS**      | 13.5 (Ventura) or newer       |
 | **CPU**        | Intel 64-bit **or** Apple Silicon |
-| **Permissions**| Screen & System Audio Recording (asked once); Accessibility for click-through & global ⌥B |
+| **Permissions**| Screen & System Audio Recording (asked once); Accessibility for click-through, pinning & bring to front |
 
 *Xcode or developer tools are **not** required to run ScreenInScreen.*
 
@@ -121,20 +123,21 @@ extra permission.*
 ## Troubleshooting
 * **Black window?**  
   Enable ScreenInScreen under **System Settings ▸ Privacy & Security ▸ Screen & System Audio Recording**.
-  ScreenInScreen now prompts you and can open that pane directly.  
-* **⌥B does nothing from another app? Clicks don't reach the monitor?**  
+  ScreenInScreen prompts you and can open that pane directly.  
+* **Clicks don't reach the monitor?**  
   Grant **Accessibility** access (see above), and check that
   **Click Through to Monitor** is ticked in the menu bar menu.  
 * **Gatekeeper blocked?**  
-  Right-click → Open once; macOS remembers the choice.
+  Click **Open Anyway** under **System Settings ▸ Privacy & Security** once;
+  macOS remembers the choice.
 
 -----------------------------------------------------------------------
 
 ## Building from source
-Requires Xcode 15 or newer.
+Requires Xcode 16 or newer.
 
 ```sh
-packaging/package.sh 0.2.0   # builds, ad-hoc signs, and creates a DMG
+packaging/package.sh   # builds (universal), ad-hoc signs, and creates a DMG
 ```
 
 The app and DMG land in `build/dd/Build/Products/Release/`. To just build,

@@ -1,23 +1,25 @@
 #!/bin/bash
 # Builds ScreenInScreen.app (Release) and a styled DMG installer.
-# Usage: packaging/package.sh [version]
+# Usage: packaging/package.sh [version]   (default: the Xcode project's version)
 set -euo pipefail
 
-VERSION="${1:-0.0.1}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 APP_NAME="ScreenInScreen"
+VERSION="${1:-$(sed -n 's/.*MARKETING_VERSION = \(.*\);/\1/p' "$APP_NAME.xcodeproj/project.pbxproj" | head -1)}"
 VOL="$APP_NAME Installer"          # must match packaging/dmg_DS_Store!
 DD="$ROOT/build/dd"
 BIN="$DD/Build/Products/Release"
 APP="$BIN/$APP_NAME.app"
 
+# The generic destination builds for Apple Silicon *and* Intel; without it,
+# xcodebuild only builds for the Mac it runs on.
 echo "==> Building $APP_NAME $VERSION"
 xcodebuild -project "$APP_NAME.xcodeproj" -scheme "$APP_NAME" \
-  -configuration Release -derivedDataPath "$DD" \
+  -configuration Release -destination "generic/platform=macOS" -derivedDataPath "$DD" \
   CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-  MARKETING_VERSION="$VERSION" build >/dev/null
+  MARKETING_VERSION="$VERSION" -quiet build
 
 # Ad-hoc sign so Gatekeeper offers "Open Anyway" rather than "app is damaged".
 # Entitlements matter here: the app needs Screen Recording.
